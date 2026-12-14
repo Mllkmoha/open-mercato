@@ -15,6 +15,9 @@ import type {
  */
 export type AgentRunStatus = 'running' | 'waiting_external' | 'ok' | 'error' | 'cancelled'
 
+export const AGENT_RUN_RUNNING_STATUS = 'running' satisfies AgentRunStatus
+export const AGENT_RUN_WAITING_EXTERNAL_STATUS = 'waiting_external' satisfies AgentRunStatus
+
 /** Distinguishes production traffic from eval replays across runs and proposals. */
 export type AgentRunSource = 'runtime' | 'eval'
 
@@ -29,6 +32,13 @@ export type AgentToolCallStatus = 'ok' | 'error'
 @Unique({ name: 'agent_runs_runtime_external_uq', properties: ['runtime', 'externalRunId'] })
 @Index({ name: 'agent_runs_agent_def_idx', properties: ['agentId', 'createdAt'] })
 @Index({ name: 'agent_runs_org_status_created_idx', properties: ['organizationId', 'status', 'createdAt'] })
+// External-runtime sweeper (expiry + interrupted settlement) runs system-wide,
+// so the index leads with status rather than tenant; partial to external runs.
+@Index({
+  name: 'agent_runs_external_sweep_idx',
+  expression:
+    `create index "agent_runs_external_sweep_idx" on "agent_runs" ("status", "external_expires_at") where "external_runner" is not null`,
+})
 @Index({
   name: 'agent_runs_eval_failed_idx',
   expression:
@@ -59,6 +69,9 @@ export class AgentRun {
     | 'model'
     | 'runtime'
     | 'externalRunId'
+    | 'externalRunner'
+    | 'externalExpiresAt'
+    | 'externalClaimedAt'
     | 'confidence'
     | 'inputTokens'
     | 'outputTokens'
@@ -154,6 +167,25 @@ export class AgentRun {
   /** Runtime-native run id; part of the ingestion idempotency key. */
   @Property({ name: 'external_run_id', type: 'varchar', length: 200, nullable: true })
   externalRunId?: string | null
+
+  /**
+   * Registered runner key (`runtime: 'external'` runs) — the provider a waiting
+   * run is parked on; stamped by `runs.wait_external`, kept after settlement.
+   */
+  @Property({ name: 'external_runner', type: 'varchar', length: 100, nullable: true })
+  externalRunner?: string | null
+
+  /** Deadline of a `waiting_external` run; the expiry sweeper fails it with `external_timeout` past this. */
+  @Property({ name: 'external_expires_at', type: Date, nullable: true })
+  externalExpiresAt?: Date | null
+
+  /**
+   * When settlement claimed the run (`waiting_external → running`). A run still
+   * `running` long after its claim lost its settling process; the sweeper fails
+   * it with `external_settlement_interrupted`.
+   */
+  @Property({ name: 'external_claimed_at', type: Date, nullable: true })
+  externalClaimedAt?: Date | null
 
   @Property({ name: 'confidence', type: 'float', nullable: true })
   confidence?: number | null
