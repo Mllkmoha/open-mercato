@@ -56,6 +56,7 @@
     "@open-mercato/documents": "workspace:*",
     "@open-mercato/ecommerce": "workspace:*",
     "@open-mercato/enterprise": "workspace:*",
+    "@open-mercato/enterprise-elevenlabs": "workspace:*",
     "@open-mercato/enterprise-ocr-provider-antigravity": "workspace:*",
     "@open-mercato/enterprise-ocr-provider-azure": "workspace:*",
     "@open-mercato/enterprise-ocr-provider-claude": "workspace:*",
