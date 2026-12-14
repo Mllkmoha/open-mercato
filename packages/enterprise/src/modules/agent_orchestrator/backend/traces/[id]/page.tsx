@@ -15,6 +15,8 @@ import { apiCall, apiCallOrThrow } from '@open-mercato/ui/backend/utils/apiCall'
 import { flash } from '@open-mercato/ui/backend/FlashMessages'
 import { useAppEvent } from '@open-mercato/ui/backend/injection/useAppEvent'
 import { useGuardedMutation } from '@open-mercato/ui/backend/injection/useGuardedMutation'
+import { InjectionSpot } from '@open-mercato/ui/backend/injection/InjectionSpot'
+import { extensionPoints } from '../../../extension-points'
 import { useT, useLocale } from '@open-mercato/shared/lib/i18n/context'
 import { useCoalescedReload } from '../../../components/useCoalescedReload'
 import {
@@ -518,6 +520,13 @@ export default function AgentRunTracePage({ params }: { params?: { id?: string }
     [runId],
   )
   useAppEvent(
+    'agent_orchestrator.run.progress',
+    (event) => {
+      if (event.payload?.id === runId && event.payload?.external === true) coalescedDetailReload()
+    },
+    [runId],
+  )
+  useAppEvent(
     'agent_orchestrator.run.ingested',
     (event) => {
       if (event.payload?.id === runId) coalescedDetailReload()
@@ -937,6 +946,12 @@ export default function AgentRunTracePage({ params }: { params?: { id?: string }
                     })}
                   </p>
                 ) : null}
+
+                <InjectionSpot
+                  spotId={extensionPoints.hosts.runDetailSections.spotId}
+                  context={{ runId: run.id, agentId: run.agentId, status: run.status, runtime: run.runtime ?? null }}
+                  data={run}
+                />
 
                 {/* Illustrative — mock sections grouped + de-emphasized at the bottom */}
                 {isAgentPreviewUiEnabled() ? (
