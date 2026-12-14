@@ -242,7 +242,7 @@ export default function AgentDetailPage({ params }: { params?: { id?: string } }
         .filter((widget) => (widget.placement?.kind ?? 'tab') === 'tab')
         .map((widget) => ({
           id: `ext:${widget.placement?.groupId ?? widget.widgetId}`,
-          label: widget.placement?.groupLabel ?? widget.module.metadata.title,
+          label: widget.placement?.groupLabel ?? widget.module.metadata.title ?? widget.widgetId,
           priority: typeof widget.placement?.priority === 'number' ? widget.placement.priority : 0,
           Widget: widget.module.Widget,
         }))
