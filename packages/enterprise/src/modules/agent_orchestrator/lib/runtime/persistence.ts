@@ -12,6 +12,8 @@ import { normalizeProposalEnvelope } from '../../data/proposalEnvelope'
 import { withAuditedCommand } from '../identity/agentWriteScope'
 import { resolveRunAgentVersion } from '../trace/definitionHash'
 import type { RunManifestEntryPoint } from '../trace/runManifest'
+import type { DispositionOnResult } from '../disposition/autoApprovalPolicy'
+import type { AgentDispositionReview } from '@open-mercato/core/modules/workflows/lib/agent-disposition-task'
 import type {
   AiAgentCallSettings,
   AiAgentRunChannel,
@@ -101,6 +103,24 @@ export type AgentRunCtx = {
   correlationId?: string
   /** Per-call model settings, forwarded to `runAiAgentObject` by the native runner. */
   callSettings?: AiAgentCallSettings
+  /**
+   * Set by a workflow caller that can wait for a deferred outcome (the queued
+   * INVOKE_AGENT path). Without it an external-runtime agent invoked from a
+   * workflow is refused with `external_runtime_not_deferrable` before its runner
+   * starts. Ignored by the native and OpenCode runtimes.
+   */
+  deferrable?: boolean
+  /**
+   * The INVOKE_AGENT disposition config an external proposal run needs when it
+   * settles later (`agentExternalRunService.complete()` disposes the proposal
+   * it creates). Stored on the waiting run; ignored by the other runtimes.
+   */
+  deferredDisposition?: AgentDeferredDisposition
+}
+
+export type AgentDeferredDisposition = {
+  onResult: DispositionOnResult
+  review?: AgentDispositionReview
 }
 
 export type AgentInvoker =
