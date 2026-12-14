@@ -353,7 +353,7 @@ export default function AgentDetailPage({ params }: { params?: { id?: string } }
             )}
             {injectedTabs.map((tab) => (
               <TabsTrigger key={tab.id} value={tab.id}>
-                {tab.label}
+                {t(tab.label, tab.label)}
               </TabsTrigger>
             ))}
           </TabsList>
