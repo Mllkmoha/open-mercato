@@ -262,6 +262,9 @@ export async function createRun(
     agentVersion?: string | null
     /** `sha256:<hex>` definition hash; stamped as `sha256:<first 16 hex>` when no explicit version is set. */
     definitionHash?: string | null
+    /** External runtime: the runner key and a provisional deadline, stamped at creation. */
+    externalRunner?: string | null
+    externalExpiresAt?: Date | null
   },
 ): Promise<string> {
   const { definitionHash, agentVersion, ...runInput } = input
@@ -308,9 +311,11 @@ export async function completeRun(
     resultKind: AgentResultKind
     /** Proposal confidence for proposal results; researcher runs have no confidence semantics. */
     confidence?: number | null
+    /** External runs: the settlement claim token (`runs.claim_external`); null for an unclaimed run settled by its starter. */
+    externalClaimToken?: string | null
   } & RunUsageStamp,
-): Promise<void> {
-  await withAuditedCommand(() =>
+): Promise<boolean> {
+  const { result } = await withAuditedCommand(() =>
     commandBus.execute<
       {
         runId: string
@@ -318,8 +323,9 @@ export async function completeRun(
         output: AgentResult
         resultKind: AgentResultKind
         confidence?: number | null
+        externalClaimToken?: string | null
       } & RunUsageStamp,
-      { runId: string }
+      { runId: string; applied?: boolean }
     >('agent_orchestrator.runs.complete', {
       input: {
         runId: input.runId,
@@ -327,27 +333,38 @@ export async function completeRun(
         output: input.output,
         resultKind: input.resultKind,
         ...(input.confidence !== undefined ? { confidence: input.confidence } : {}),
+        ...(input.externalClaimToken !== undefined ? { externalClaimToken: input.externalClaimToken } : {}),
         ...pickUsageStamp(input),
       },
       ctx: commandCtx,
     }),
   )
+  return result?.applied !== false
 }
 
 export async function failRun(
   commandBus: CommandBus,
   commandCtx: CommandRuntimeContext,
-  input: { runId: string; errorMessage: string } & RunUsageStamp,
-): Promise<void> {
-  await withAuditedCommand(() =>
-    commandBus.execute<{ runId: string; errorMessage: string } & RunUsageStamp, { runId: string }>(
+  input: { runId: string; errorMessage: string; externalClaimToken?: string | null } & RunUsageStamp,
+): Promise<boolean> {
+  const { result } = await withAuditedCommand(() =>
+    commandBus.execute<
+      { runId: string; errorMessage: string; externalClaimToken?: string | null } & RunUsageStamp,
+      { runId: string; applied?: boolean }
+    >(
       'agent_orchestrator.runs.fail',
       {
-        input: { runId: input.runId, errorMessage: input.errorMessage, ...pickUsageStamp(input) },
+        input: {
+          runId: input.runId,
+          errorMessage: input.errorMessage,
+          ...(input.externalClaimToken !== undefined ? { externalClaimToken: input.externalClaimToken } : {}),
+          ...pickUsageStamp(input),
+        },
         ctx: commandCtx,
       },
     ),
   )
+  return result?.applied !== false
 }
 
 function pickUsageStamp(input: RunUsageStamp): RunUsageStamp {

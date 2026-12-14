@@ -58,6 +58,14 @@ const createAgentRunSchema = z.object({
   agentType: agentTypeSchema.nullable().optional(),
   /** Display version stamped on the run: an explicit published version or `sha256:<first 16 hex>` of the definition hash. */
   agentVersion: z.string().min(1).max(50).nullable().optional(),
+  /**
+   * Registered runner key of a `runtime: 'external'` agent, stamped at creation
+   * so a run that never reaches `waiting_external` is still visible to the
+   * external-run sweeper (and settles only through the claim-token path).
+   */
+  externalRunner: z.string().min(1).max(100).nullable().optional(),
+  /** Provisional deadline of an external run; `runs.wait_external` replaces it with the runner's. */
+  externalExpiresAt: z.coerce.date().nullable().optional(),
 })
 export type CreateAgentRunInput = z.infer<typeof createAgentRunSchema>
 
@@ -78,6 +86,13 @@ const runUsageStampSchema = z.object({
   costBreakdown: z.record(z.string(), z.unknown()).nullable().optional(),
 })
 
+/**
+ * Settlement claim of an external run: the `external_claimed_at` value
+ * `runs.claim_external` returned (ISO). Absent/null for an unclaimed external
+ * run settled by the process that started it. Ignored for native runs.
+ */
+const externalClaimTokenSchema = z.string().datetime().nullable().optional()
+
 const completeAgentRunSchema = z
   .object({
     runId: z.string().uuid(),
@@ -85,6 +100,7 @@ const completeAgentRunSchema = z
     output: z.unknown().optional(),
     resultKind: z.enum(['research', 'proposal', 'artifact']).nullable().optional(),
     confidence: z.number().min(0).max(1).nullable().optional(),
+    externalClaimToken: externalClaimTokenSchema,
   })
   .merge(runUsageStampSchema)
 export type CompleteAgentRunInput = z.infer<typeof completeAgentRunSchema>
@@ -93,6 +109,7 @@ const failAgentRunSchema = z
   .object({
     runId: z.string().uuid(),
     errorMessage: z.string(),
+    externalClaimToken: externalClaimTokenSchema,
   })
   .merge(runUsageStampSchema)
 export type FailAgentRunInput = z.infer<typeof failAgentRunSchema>
@@ -151,6 +168,8 @@ export const createAgentRunCommand: CommandHandler<CreateAgentRunInput, { runId:
       invocationId: input.invocationId ?? null,
       agentType: input.agentType ?? null,
       agentVersion: input.agentVersion ?? null,
+      externalRunner: input.externalRunner ?? null,
+      externalExpiresAt: input.externalExpiresAt ?? null,
     })
     em.persist(run)
     await em.flush()
@@ -171,33 +190,75 @@ export const createAgentRunCommand: CommandHandler<CreateAgentRunInput, { runId:
   },
 }
 
+export type SettleAgentRunResult = { runId: string; applied: boolean }
+
 /**
- * An external run is settled only by the caller holding the `running` claim. Once
- * another settler (the interrupted-settlement sweeper, a cancel) moved it to a
- * terminal status, a late `complete` / `fail` from a stalled process is a no-op.
+ * Loads the run and applies `mutate` + flush. A native run is written as
+ * before. An external run (`external_runner` set) is written only by the holder
+ * of its settlement claim: inside one transaction a conditional UPDATE matching
+ * `status = 'running' AND external_claimed_at = <token>` (`IS NULL` for an
+ * unclaimed run settled by its starter) locks the row, and the settling flush
+ * follows only when it matched. A stalled settler whose claim the sweeper took
+ * over gets `applied: false` and must stop: no proposal, disposition or
+ * workflow delivery. A settled external run that belongs to a workflow
+ * invocation is marked `external_delivery_pending` in the same write.
  */
-function isSettledExternalRun(run: AgentRun): boolean {
-  return run.externalRunner != null && run.status !== AGENT_RUN_RUNNING_STATUS
+async function writeRunGuarded(
+  em: EntityManager,
+  runId: string,
+  claimToken: string | null | undefined,
+  mutate: (run: AgentRun) => Promise<void> | void,
+  options: { settles: boolean },
+): Promise<{ run: AgentRun; applied: boolean }> {
+  const run = await em.findOne(AgentRun, { id: runId })
+  if (!run) throw new Error(`[internal] agent run not found: ${runId}`)
+  if (run.externalRunner == null) {
+    await mutate(run)
+    await em.flush()
+    return { run, applied: true }
+  }
+  return em.transactional(async (tx) => {
+    const affected = await tx.nativeUpdate(
+      AgentRun,
+      {
+        id: runId,
+        status: AGENT_RUN_RUNNING_STATUS,
+        externalClaimedAt: claimToken ? new Date(claimToken) : null,
+      },
+      { updatedAt: new Date() },
+    )
+    if (affected === 0) return { run, applied: false }
+    const locked = (await tx.findOne(AgentRun, { id: runId })) ?? run
+    await mutate(locked)
+    if (options.settles) locked.externalDeliveryPending = Boolean(locked.workflowInstanceId && locked.invocationId)
+    await tx.flush()
+    return { run: locked, applied: true }
+  })
 }
 
-export const completeAgentRunCommand: CommandHandler<CompleteAgentRunInput, { runId: string }> = {
+export const completeAgentRunCommand: CommandHandler<CompleteAgentRunInput, SettleAgentRunResult> = {
   id: 'agent_orchestrator.runs.complete',
   async execute(rawInput, ctx) {
     const input = completeAgentRunSchema.parse(rawInput)
     const em = (ctx.container.resolve('em') as EntityManager).fork()
-    const run = await em.findOne(AgentRun, { id: input.runId })
-    if (!run) throw new Error(`[internal] agent run not found: ${input.runId}`)
-    if (isSettledExternalRun(run)) return { runId: run.id }
-    run.status = input.status
-    run.output = input.output ?? null
-    run.resultKind = input.resultKind ?? null
-    if (input.confidence !== undefined) run.confidence = input.confidence
-    await applyUsageStamp(run, input, ctx.container)
-    // Forensic fact: stamped once at the terminal transition, never overwritten
-    // (same flush as the status change — atomic per row).
-    if (!run.completedAt) run.completedAt = new Date()
-    run.updatedAt = new Date()
-    await em.flush()
+    const { run, applied } = await writeRunGuarded(
+      em,
+      input.runId,
+      input.externalClaimToken,
+      async (target) => {
+        target.status = input.status
+        target.output = input.output ?? null
+        target.resultKind = input.resultKind ?? null
+        if (input.confidence !== undefined) target.confidence = input.confidence
+        await applyUsageStamp(target, input, ctx.container)
+        // Forensic fact: stamped once at the terminal transition, never overwritten
+        // (same flush as the status change — atomic per row).
+        if (!target.completedAt) target.completedAt = new Date()
+        target.updatedAt = new Date()
+      },
+      { settles: true },
+    )
+    if (!applied) return { runId: run.id, applied: false }
     await invalidateAgentRunCache(
       ctx.container,
       { id: run.id, tenantId: run.tenantId, organizationId: run.organizationId },
@@ -213,25 +274,30 @@ export const completeAgentRunCommand: CommandHandler<CompleteAgentRunInput, { ru
       organizationId: run.organizationId,
     }, { persistent: true })
 
-    return { runId: run.id }
+    return { runId: run.id, applied: true }
   },
 }
 
-export const failAgentRunCommand: CommandHandler<FailAgentRunInput, { runId: string }> = {
+export const failAgentRunCommand: CommandHandler<FailAgentRunInput, SettleAgentRunResult> = {
   id: 'agent_orchestrator.runs.fail',
   async execute(rawInput, ctx) {
     const input = failAgentRunSchema.parse(rawInput)
     const em = (ctx.container.resolve('em') as EntityManager).fork()
-    const run = await em.findOne(AgentRun, { id: input.runId })
-    if (!run) throw new Error(`[internal] agent run not found: ${input.runId}`)
-    if (isSettledExternalRun(run)) return { runId: run.id }
-    run.status = 'error'
-    run.errorMessage = input.errorMessage
-    // Failed runs still consumed tokens — stamp usage/cost when supplied.
-    await applyUsageStamp(run, input, ctx.container)
-    if (!run.completedAt) run.completedAt = new Date()
-    run.updatedAt = new Date()
-    await em.flush()
+    const { run, applied } = await writeRunGuarded(
+      em,
+      input.runId,
+      input.externalClaimToken,
+      async (target) => {
+        target.status = 'error'
+        target.errorMessage = input.errorMessage
+        // Failed runs still consumed tokens — stamp usage/cost when supplied.
+        await applyUsageStamp(target, input, ctx.container)
+        if (!target.completedAt) target.completedAt = new Date()
+        target.updatedAt = new Date()
+      },
+      { settles: true },
+    )
+    if (!applied) return { runId: run.id, applied: false }
     await invalidateAgentRunCache(
       ctx.container,
       { id: run.id, tenantId: run.tenantId, organizationId: run.organizationId },
@@ -247,7 +313,7 @@ export const failAgentRunCommand: CommandHandler<FailAgentRunInput, { runId: str
       organizationId: run.organizationId,
     }, { persistent: true })
 
-    return { runId: run.id }
+    return { runId: run.id, applied: true }
   },
 }
 
@@ -276,17 +342,26 @@ export const waitExternalAgentRunCommand: CommandHandler<WaitExternalAgentRunInp
   async execute(rawInput, ctx) {
     const input = waitExternalAgentRunSchema.parse(rawInput)
     const em = (ctx.container.resolve('em') as EntityManager).fork()
-    const run = await em.findOne(AgentRun, { id: input.runId, tenantId: input.tenantId, organizationId: input.organizationId })
-    if (!run) throw new Error(`[internal] agent run not found: ${input.runId}`)
-    if (run.status !== 'running') return { runId: run.id, waiting: false }
-    run.status = AGENT_RUN_WAITING_EXTERNAL_STATUS
-    run.externalRunId = input.externalRunId
-    run.externalRunner = input.externalRunner
-    run.externalExpiresAt = input.expiresAt
-    run.externalClaimedAt = null
-    run.output = input.state
-    run.updatedAt = new Date()
-    await em.flush()
+    const head = await em.findOne(AgentRun, { id: input.runId, tenantId: input.tenantId, organizationId: input.organizationId })
+    if (!head) throw new Error(`[internal] agent run not found: ${input.runId}`)
+    if (head.status !== AGENT_RUN_RUNNING_STATUS || head.externalClaimedAt) return { runId: head.id, waiting: false }
+    if (!head.externalRunner) head.externalRunner = input.externalRunner
+    const { run, applied } = await writeRunGuarded(
+      em,
+      input.runId,
+      null,
+      (target) => {
+        target.status = AGENT_RUN_WAITING_EXTERNAL_STATUS
+        target.externalRunId = input.externalRunId
+        target.externalRunner = input.externalRunner
+        target.externalExpiresAt = input.expiresAt
+        target.externalClaimedAt = null
+        target.output = input.state
+        target.updatedAt = new Date()
+      },
+      { settles: false },
+    )
+    if (!applied) return { runId: run.id, waiting: false }
     await invalidateAgentRunCache(
       ctx.container,
       { id: run.id, tenantId: run.tenantId, organizationId: run.organizationId },
@@ -303,6 +378,11 @@ const claimExternalAgentRunSchema = runScopeSchema.extend({
    * `waiting_external → running` claim.
    */
   interruptedClaimBefore: z.coerce.date().optional(),
+  /**
+   * Start recovery mode: claim an external run still `running` and never claimed
+   * (it never reached `waiting_external`) that was created before this instant.
+   */
+  unclaimedCreatedBefore: z.coerce.date().optional(),
 })
 export type ClaimExternalAgentRunInput = z.infer<typeof claimExternalAgentRunSchema>
 
@@ -315,9 +395,19 @@ export type ClaimExternalAgentRunInput = z.infer<typeof claimExternalAgentRunSch
  *
  * With `interruptedClaimBefore` it instead re-claims an external run left
  * `running` by a settling process that died (claim older than the cutoff),
- * re-stamping the claim so concurrent sweepers recover it exactly once.
+ * re-stamping the claim so concurrent sweepers recover it exactly once. With
+ * `unclaimedCreatedBefore` it claims an external run stuck `running` before it
+ * ever reached `waiting_external`. The returned `claimToken` is the stamped
+ * claim; settlement presents it, so a superseded settler's write never lands.
  */
-export const claimExternalAgentRunCommand: CommandHandler<ClaimExternalAgentRunInput, { runId: string; claimed: boolean }> = {
+export type ClaimExternalAgentRunResult = {
+  runId: string
+  claimed: boolean
+  /** The stamped `external_claimed_at` (ISO) — the token `runs.complete` / `runs.fail` must present. Null when not claimed. */
+  claimToken: string | null
+}
+
+export const claimExternalAgentRunCommand: CommandHandler<ClaimExternalAgentRunInput, ClaimExternalAgentRunResult> = {
   id: 'agent_orchestrator.runs.claim_external',
   async execute(rawInput, ctx) {
     const input = claimExternalAgentRunSchema.parse(rawInput)
@@ -331,13 +421,22 @@ export const claimExternalAgentRunCommand: CommandHandler<ClaimExternalAgentRunI
           externalRunner: { $ne: null },
           externalClaimedAt: { $lt: input.interruptedClaimBefore },
         }
-      : { ...scope, status: AGENT_RUN_WAITING_EXTERNAL_STATUS }
+      : input.unclaimedCreatedBefore
+        ? {
+            ...scope,
+            status: AGENT_RUN_RUNNING_STATUS,
+            externalRunner: { $ne: null },
+            externalClaimedAt: null,
+            createdAt: { $lt: input.unclaimedCreatedBefore },
+          }
+        : { ...scope, status: AGENT_RUN_WAITING_EXTERNAL_STATUS }
     const affected = await em.nativeUpdate(AgentRun, where, {
       status: AGENT_RUN_RUNNING_STATUS,
       externalClaimedAt: now,
       updatedAt: now,
     })
-    return { runId: input.runId, claimed: affected > 0 }
+    const claimed = affected > 0
+    return { runId: input.runId, claimed, claimToken: claimed ? now.toISOString() : null }
   },
 }
 
